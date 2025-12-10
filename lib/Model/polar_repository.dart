@@ -2,8 +2,10 @@
 import 'dart:async';
 
 import 'package:polar/polar.dart';
+
 import 'polar_device.dart';
 import 'log_message.dart';
+import 'imu_sample.dart';
 
 enum PolarConnectionState {
   disconnected,
@@ -14,7 +16,7 @@ enum PolarConnectionState {
 class PolarRepository {
   final Polar _polar = Polar();
 
-  // Streams ut mot ViewModel
+  // ---- Streams ut mot ViewModels ----
   final _devicesController =
       StreamController<List<PolarDevice>>.broadcast();
   final _connectionStateController =
@@ -22,22 +24,32 @@ class PolarRepository {
   final _logController =
       StreamController<LogMessage>.broadcast();
 
+  // IMU–stream (ACC + GYRO) för MeasurementViewModel
+  final _imuController =
+      StreamController<ImuSample>.broadcast();
+
   Stream<List<PolarDevice>> get devicesStream =>
       _devicesController.stream;
   Stream<PolarConnectionState> get connectionStateStream =>
       _connectionStateController.stream;
   Stream<LogMessage> get logStream => _logController.stream;
+  Stream<ImuSample> get imuStream => _imuController.stream;
 
-  // Interna subscriptions
+  // ---- Interna subscriptions ----
   StreamSubscription? _scanSub;
   StreamSubscription? _connectingSub;
   StreamSubscription? _connectedSub;
   StreamSubscription? _disconnectedSub;
   StreamSubscription? _featureReadySub;
   StreamSubscription? _accSub;
-  // (gyroSub kommer senare)
+  StreamSubscription? _gyroSub;
 
   String? _currentDeviceId;
+
+  // senaste gyro-värden (används när vi packar ihop ImuSample)
+  double _lastGx = 0.0;
+  double _lastGy = 0.0;
+  double _lastGz = 0.0;
 
   PolarRepository() {
     // Sätt upp callbacks från Polar-SDK:t
@@ -76,8 +88,8 @@ class PolarRepository {
   }
 
   /// Starta scan efter Polar-enheter.
-  /// Endast Polar-enheter returneras av `searchForDevice`, vilket
-  /// uppfyller labbkravet att bara Polar ska visas.:contentReference[oaicite:13]{index=13}
+  /// Endast Polar-enheter returneras av `searchForDevice`,
+  /// så vi uppfyller kravet att bara Polar visas.
   void startScan() {
     _log('Starting scan for Polar devices...');
     _scanSub?.cancel();
@@ -91,12 +103,14 @@ class PolarRepository {
         rssi: info.rssi,
       );
 
-      final already = devices.any(
-          (d) => d.deviceId == device.deviceId);
+      final already =
+          devices.any((d) => d.deviceId == device.deviceId);
       if (!already) {
         devices.add(device);
         _devicesController.add(List.unmodifiable(devices));
-        _log('Found device: ${device.name} (${device.deviceId}), RSSI ${device.rssi}');
+        _log(
+          'Found device: ${device.name} (${device.deviceId}), RSSI ${device.rssi}',
+        );
       }
     }, onError: (error) {
       _log('Scan error: $error');
@@ -114,52 +128,79 @@ class PolarRepository {
     _log('Requesting connection to $deviceId');
     try {
       await _polar.connectToDevice(deviceId);
-      // När anslutningen är klar och feature onlineStreaming är redo
+      // När anslutningen är klar och onlineStreaming är redo
       // triggas _featureReadySub och vi startar streaming där.
     } catch (e) {
       _log('Connection error: $e');
-      // Här kommer ViewModel/Views visa en alert enligt labbkravet
     }
   }
 
   Future<void> disconnect() async {
     final id = _currentDeviceId;
     if (id == null) return;
+
     _log('Disconnecting from $id');
     await _polar.disconnectFromDevice(id);
     _currentDeviceId = null;
+
     await _accSub?.cancel();
+    await _gyroSub?.cancel();
     _accSub = null;
+    _gyroSub = null;
   }
 
-  /// Startar ACC-stream (och senare gyro) så fort det är möjligt.
+  /// Startar ACC + (om möjligt) GYRO streaming.
+  /// ACC-samples + senaste gyro-värden packas ihop till ImuSample
+  /// som MeasurementViewModel använder till algoritm 1 & 2.
   Future<void> _startAccAndMaybeGyroStreaming(
       String identifier) async {
     try {
       final availableTypes =
-          await _polar.getAvailableOnlineStreamDataTypes(identifier);
+          await _polar.getAvailableOnlineStreamDataTypes(
+              identifier);
       _log('Available online stream types: $availableTypes');
 
-      if (availableTypes.contains(PolarDataType.acc)) {
-        _log('Starting ACC streaming...');
-        _accSub = _polar.startAccStreaming(identifier).listen(
-          (accData) {
-            // JUST NU: bara logga att vi fått data.
-            // Senare plockar vi ut x,y,z och räknar vinkel.
-            _log(
-                'ACC data received: ${accData.samples.length} samples');
-          },
-          onError: (error) {
-            _log('ACC streaming error: $error');
-          },
-        );
+      // --- gyro först, så vi har aktuella gyro-värden när ACC kommer ---
+      if (availableTypes.contains(PolarDataType.gyro)) {
+        _log('Starting GYRO streaming...');
+        _gyroSub = _polar
+            .startGyroStreaming(identifier)
+            .listen((gyroData) {
+          for (final s in gyroData.samples) {
+            _lastGx = s.x.toDouble();
+            _lastGy = s.y.toDouble();
+            _lastGz = s.z.toDouble();
+          }
+        }, onError: (error) {
+          _log('GYRO streaming error: $error');
+        });
       } else {
-        _log('ACC streaming is NOT available on this device');
+        _log('Gyro streaming is NOT available on this device');
       }
 
-      if (availableTypes.contains(PolarDataType.gyro)) {
-        _log('Gyro streaming is available (we add it senare)');
-        // TODO: startGyroStreaming på samma sätt
+      // --- ACC streaming, här skickar vi ImuSample vidare ---
+      if (availableTypes.contains(PolarDataType.acc)) {
+        _log('Starting ACC streaming...');
+        _accSub = _polar
+            .startAccStreaming(identifier)
+            .listen((accData) {
+          for (final s in accData.samples) {
+            final sample = ImuSample(
+              time: DateTime.now(), // kan bytas till s.timeStamp om du vill
+              ax: s.x.toDouble(),
+              ay: s.y.toDouble(),
+              az: s.z.toDouble(),
+              gx: _lastGx,
+              gy: _lastGy,
+              gz: _lastGz,
+            );
+            _imuController.add(sample);
+          }
+        }, onError: (error) {
+          _log('ACC streaming error: $error');
+        });
+      } else {
+        _log('ACC streaming is NOT available on this device');
       }
     } catch (e) {
       _log('Error while starting streaming: $e');
@@ -174,9 +215,11 @@ class PolarRepository {
     await _disconnectedSub?.cancel();
     await _featureReadySub?.cancel();
     await _accSub?.cancel();
+    await _gyroSub?.cancel();
 
     await _devicesController.close();
     await _connectionStateController.close();
     await _logController.close();
+    await _imuController.close();
   }
 }

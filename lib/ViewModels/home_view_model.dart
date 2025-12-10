@@ -11,12 +11,13 @@ class HomeViewModel extends ChangeNotifier {
 
   List<PolarDevice> _devices = [];
   List<LogMessage> _logs = [];
-  PolarConnectionState _connectionState = PolarConnectionState.disconnected;
+  PolarConnectionState _connectionState =
+      PolarConnectionState.disconnected;
+
   StreamSubscription? _devicesSub;
   StreamSubscription? _stateSub;
   StreamSubscription? _logSub;
 
-  // 🔹 Ny flagga
   bool _isScanning = false;
 
   List<PolarDevice> get devices => _devices;
@@ -44,13 +45,13 @@ class HomeViewModel extends ChangeNotifier {
   }
 
   void startScan() {
-    _isScanning = true;          // 🔹 sätt true
+    _isScanning = true;
     notifyListeners();
     _repository.startScan();
   }
 
   void stopScan() {
-    _isScanning = false;         // 🔹 sätt false
+    _isScanning = false;
     notifyListeners();
     _repository.stopScan();
   }
@@ -63,7 +64,6 @@ class HomeViewModel extends ChangeNotifier {
     await _repository.disconnect();
   }
 
-  /// Anropas när användaren trycker på "clear logs"
   void clearLogs() {
     _logs = [];
     notifyListeners();
@@ -74,7 +74,7 @@ class HomeViewModel extends ChangeNotifier {
     _devicesSub?.cancel();
     _stateSub?.cancel();
     _logSub?.cancel();
-    _repository.dispose();
+    // _repository.dispose();  // tas bort, sköts i main.dart
     super.dispose();
   }
 }
